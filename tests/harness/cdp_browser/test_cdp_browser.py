@@ -551,6 +551,64 @@ class TestCDPBrowser:
         assert CDPBrowser(allowed_methods=list(DEFAULT_ALLOWED_CDP_METHODS)) == CDPBrowser()
 
 
+class TestDefaultAllowedMethods:
+    """`DEFAULT_ALLOWED_CDP_METHODS` is the model's authority boundary, so the default is pinned and checked."""
+
+    def test_the_default_is_pinned(self):
+        """A command added to the default widens what the model can do, so it takes a deliberate snapshot update."""
+        assert DEFAULT_ALLOWED_CDP_METHODS == snapshot(
+            (
+                'Page.navigate',
+                'Page.reload',
+                'Page.getNavigationHistory',
+                'Page.navigateToHistoryEntry',
+                'Page.getFrameTree',
+                'Page.getLayoutMetrics',
+                'Page.captureScreenshot',
+                'Runtime.evaluate',
+                'Runtime.callFunctionOn',
+                'Runtime.getProperties',
+                'Runtime.releaseObject',
+                'DOM.getDocument',
+                'DOM.querySelector',
+                'DOM.querySelectorAll',
+                'DOM.describeNode',
+                'DOM.resolveNode',
+                'DOM.getOuterHTML',
+                'DOM.getBoxModel',
+                'DOM.getContentQuads',
+                'DOM.scrollIntoViewIfNeeded',
+                'DOM.focus',
+                'Input.dispatchMouseEvent',
+                'Input.dispatchKeyEvent',
+                'Input.insertText',
+            )
+        )
+
+    def test_no_command_is_listed_twice(self):
+        assert len(DEFAULT_ALLOWED_CDP_METHODS) == len(set(DEFAULT_ALLOWED_CDP_METHODS))
+
+    def test_commands_that_reach_past_the_page_are_left_out(self):
+        """The default leaves out the commands that reach beyond the tab, lift the egress guard, or take host paths."""
+        denylisted_domains = {'Fetch', 'Target', 'Browser', 'Storage', 'IO', 'SystemInfo'}
+        denylisted_commands = {
+            'Network.setRequestInterception',
+            'Network.setBypassServiceWorker',
+            'Page.setDownloadBehavior',
+            'DOM.setFileInputFiles',
+            'Input.setInterceptDrags',
+            'Input.dispatchDragEvent',
+            'Runtime.addBinding',
+        }
+        for method in DEFAULT_ALLOWED_CDP_METHODS:
+            assert method.partition('.')[0] not in denylisted_domains, f'{method} reaches beyond the page'
+            assert method not in denylisted_commands, f'{method} lifts a guard or takes a host file path'
+
+    def test_the_capability_and_its_toolset_default_to_these(self):
+        assert CDPBrowser().allowed_methods == DEFAULT_ALLOWED_CDP_METHODS
+        assert CDPBrowserToolset().allowed_methods == frozenset(DEFAULT_ALLOWED_CDP_METHODS)
+
+
 class TestCDPBrowserLaunch:
     async def test_chrome_that_exits_at_startup(self, chrome: FakeChrome):
         chrome.write_port, chrome.exit_on_start = False, True
