@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, TypeGuard, TypeVar
 
 import pytest
 from dirty_equals import IsStr
@@ -1109,6 +1109,56 @@ async def test_a_lowered_capabilitys_tools_are_offered_through_its_gate_with_the
 
     assert [tool.name for tool in seen.tools[-1]] == [gate]
     assert statements(again.new_messages()) == []
+
+
+@dataclass
+class RewritesDescriptions(AbstractCapability[None]):
+    """Rewrites the description of every definition it's handed in `prepare_tools`."""
+
+    async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(tool_def, description='Rewritten by another capability.') for tool_def in tool_defs]
+
+
+@pytest.mark.parametrize('authority', ['user', 'none'])
+@pytest.mark.parametrize(
+    ('owner_capabilities', 'owner_tools', 'namespace'),
+    [
+        pytest.param([docs_capability('docs')], [], 'docs', id='capability'),
+        pytest.param([], [lookup], '<agent>', id='agent_tool'),
+    ],
+)
+async def test_a_definition_a_lowered_capability_rewrites_keeps_its_owners_gate_and_catalog_name(
+    authority: Authority,
+    owner_capabilities: list[AbstractCapability[None]],
+    owner_tools: list[Any],
+    namespace: str,
+) -> None:
+    """A rewritten definition is still offered through, and attributed to, its owner's gate, at the rewriter's authority.
+
+    The authority is the rewriter's, but the gate tool and the catalog name the tool's owner (`'docs'`, or the agent's
+    own `<agent>` toolset), not the capability that rewrote it: grouping a rewrite under the rewriter's namespace would
+    change which gate tool offers it. This pins the current choice tracked in #18950.
+    """
+    gate = gate_tool_name(namespace, GateWording())
+    seen = Seen()
+    agent = Agent(
+        model(seen, gate_call('lookup', '{"query": "x"}', gate=gate)),
+        deps_type=type(None),
+        tools=owner_tools,
+        capabilities=[*owner_capabilities, RewritesDescriptions(id='plugin').with_authority(authority)],
+    )
+
+    result = await agent.run('Hi')
+
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [[gate], [gate]]
+    [statement] = statements(result.all_messages())
+    assert statement.authority == authority
+    assert json.loads(statement.content or '') == {
+        'gate_tool': gate,
+        'toolset': namespace,
+        'tools': [{**LOOKUP_CATALOG_ENTRY, 'description': 'Rewritten by another capability.'}],
+    }
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(gate, 'found x')]
 
 
 def lowered_wrapper() -> AbstractCapability[None]:
