@@ -500,6 +500,17 @@ def test_a_finding_the_review_job_dropped_fails_the_status_only_when_blocking(
     assert 'general: dropped 1 findings outside the changed lines.' in capsys.readouterr().out
 
 
+def test_a_misquote_the_review_job_dropped_does_not_fail_the_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A verified misquote is no blocking finding: its count stays visible and the status passes."""
+    github = FakeGitHub()
+    publish(github, _publish_env(tmp_path, _result('general').model_copy(update={'misquoted': {'high': 1}})))
+    assert github.reviews == []
+    assert [status[1:3] for status in github.statuses] == [('success', 'Reviewed by general.')]
+    assert 'general: dropped 1 verified misquotes.' in capsys.readouterr().out
+
+
 def _finding(body: str, line: int = 3) -> ReviewFinding:
     return ReviewFinding.model_validate(
         {'path': 'a.py', 'line': line, 'side': 'RIGHT', 'severity': 'high', 'body': body}

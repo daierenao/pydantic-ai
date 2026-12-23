@@ -1524,7 +1524,7 @@ MISREAD = "This line is a Python syntax error: `mat'A step {item.id!r}'` has an 
 def test_only_the_verified_match_misquote_is_ignored(
     tmp_path: Path, source: str, body: str, side: str, kept: bool
 ) -> None:
-    """A verified misquote neither posts a finding nor fails the publisher as an out-of-scope blocker."""
+    """A verified misquote posts no finding: it is counted as misquoted, never as a dropped blocker."""
     head = tmp_path / 'head'
     head.mkdir()
     (head / 'a.py').write_text('\n\n' + source, encoding='utf-8')
@@ -1539,6 +1539,7 @@ def test_only_the_verified_match_misquote_is_ignored(
     )
     assert len(result.findings) == int(kept)
     assert result.dropped == {}
+    assert result.misquoted == ({} if kept else {'high': 1})
 
 
 def test_syntax_error_claim_on_a_missing_or_linked_file_stays(tmp_path: Path) -> None:

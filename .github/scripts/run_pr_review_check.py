@@ -231,6 +231,7 @@ def check_result(
     outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
     findings: list[ReviewFinding] = []
     dropped: Counter[Severity] = Counter()
+    misquoted: Counter[Severity] = Counter()
     private_report = ''
     areas: list[AreaClaim] = []
     at_step_budget = usage.steps >= check.max_steps
@@ -252,6 +253,8 @@ def check_result(
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
             # either leaves this job, so the publisher can fail a blocking one.
+            # A tests-and-dependencies finding cleared by `misquoted_match` is a false syntax claim, not a dropped
+            # blocking finding: its count leaves in `misquoted`, which the publisher reports without failing on it.
             # The labeler reports areas, never findings.
             for finding in [] if check.name == AREA_LABELER.name else result.findings:
                 if finding.path not in files or (finding.side, finding.line) not in changed.get(
@@ -260,6 +263,8 @@ def check_result(
                     dropped[finding.severity] += 1
                 elif check.name != 'tests-and-dependencies' or not misquoted_match(finding, head):
                     findings.append(finding)
+                else:
+                    misquoted[finding.severity] += 1
             coverage, private_report = result.coverage, result.private_report
             if check.name == AREA_LABELER.name:
                 areas, private_report = [c for c in result.areas if c.area in AREA_IDS][:MAX_CLAIMS], ''
@@ -274,6 +279,7 @@ def check_result(
         outcome=outcome,
         findings=findings,
         dropped=dict(dropped),
+        misquoted=dict(misquoted),
         coverage=coverage,
         steps=usage.steps,
         tokens=usage.tokens,
@@ -402,7 +408,8 @@ def main() -> None:
     (output / f'{check.name}.json').write_text(result.model_dump_json(), encoding='utf-8')
     print(
         f'{check.name}: {result.outcome}, {len(result.findings)} findings, '
-        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, {usage.steps} steps, '
+        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, '
+        f'{sum(result.misquoted.values())} verified misquotes dropped, {usage.steps} steps, '
         f'{usage.tokens:,} tokens, {usage.seconds} s'
     )
 

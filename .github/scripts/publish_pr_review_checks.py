@@ -74,6 +74,8 @@ class CheckResult(BaseModel):
     findings: list[ReviewFinding]
     dropped: dict[Severity, int]
     """How many findings of each severity the review job left out for sitting off the changed lines."""
+    misquoted: dict[Severity, int] = {}
+    """How many findings of each severity the review job left out as a verified quote misread."""
     coverage: str
     steps: int
     tokens: int
@@ -394,6 +396,8 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         ]
         if dropped := len(outside) + sum(result.dropped.values()):
             print(f'{check}: dropped {dropped} findings outside the changed lines.')
+        if misquoted := sum(result.misquoted.values()):
+            print(f'{check}: dropped {misquoted} verified misquotes.')
         update: dict[str, object] = {'findings': [f for f in result.findings if f not in outside]}
         # A blocking finding placed on an unchanged line must not pass.
         if any(f.severity in BLOCKING for f in outside) or not BLOCKING.isdisjoint(result.dropped):
