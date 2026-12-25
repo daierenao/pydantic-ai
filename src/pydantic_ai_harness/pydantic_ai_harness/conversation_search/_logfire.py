@@ -24,6 +24,10 @@ from opentelemetry.trace import NoOpTracer
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CAPABILITY_PART_TYPES,
+    CapabilitySource,
+    CompactionKind,
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -31,15 +35,16 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     NativeToolCallPart,
     NativeToolReturnPart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
-from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -244,6 +249,93 @@ def _arguments(part: dict[str, object], left_out: bool) -> dict[str, object] | s
     return value if isinstance(value, str) else None
 
 
+_UNSOURCED = CapabilitySource('', authority='none')
+"""The source of a part rebuilt from a trace that records none: data, written by no one the trace knows."""
+
+
+def _statement_key(part: dict[str, object]) -> tuple[str, str] | None:
+    """The `(capability_kind, state_key)` a statement of state records, or `None` for any other part.
+
+    A run recorded with `include_content=False` holds neither the key nor the value, so its statements can't be told
+    apart and stay out.
+    """
+    kind, key = part.get('capability_kind'), part.get('state_key')
+    if 'state_statement' in part and isinstance(kind, str) and isinstance(key, str):
+        return kind, key
+    return None
+
+
+def _statement_part(part: dict[str, object], kind: str, key: str) -> ModelRequestPart:
+    """The current statement of a key, as the `StatePart` kind it records when this process has that kind imported.
+
+    Otherwise it's a capability part that keeps its kind, so it still renders and searches as data of that kind, never
+    as the user's words.
+    """
+    capability_id = _str_or_none(part.get('capability_id'))
+    record_id = _str_or_none(part.get('record_id')) or str(uuid.uuid4())
+    on_change: Literal['append', 'rewrite'] = 'rewrite' if part.get('state_on_change') == 'rewrite' else 'append'
+    cls = CAPABILITY_PART_TYPES.get(kind)
+    if cls is not None and issubclass(cls, StatePart):
+        return cls(
+            key=key,
+            content=_content(part),
+            on_change=on_change,
+            capability_id=capability_id,
+            record_id=record_id,
+        )
+    return UnknownCapabilityPart(
+        kind=kind,
+        content=_content(part),
+        source=_UNSOURCED,
+        capability_id=capability_id,
+        record_id=record_id,
+    )
+
+
+def _current_statements(entries: list[object]) -> dict[tuple[int, int], ModelRequestPart]:
+    """The statement in effect for each `(capability_kind, state_key)` of the history, by its position in it.
+
+    A later statement of a key replaces the earlier ones, and a key whose latest statement is withdrawn has none left.
+    """
+    latest: dict[tuple[str, str], tuple[int, int]] = {}
+    recorded: dict[tuple[int, int], dict[str, object]] = {}
+    for entry_index, entry in enumerate(entries):
+        message = cast(dict[str, object], entry) if isinstance(entry, dict) else {}
+        for part_index, part in enumerate(_dicts(message.get('parts'))):
+            identity = _statement_key(part)
+            if identity is None:
+                continue
+            position = (entry_index, part_index)
+            latest[identity] = position
+            recorded[position] = part
+    return {
+        position: _statement_part(recorded[position], *identity)
+        for identity, position in latest.items()
+        if not recorded[position].get('state_withdrawn')
+    }
+
+
+def _compaction_part(part: dict[str, object]) -> CompactionPart:
+    """A compaction part, as the kind it records: a summary, or a truncation of the history before it."""
+    kind: CompactionKind = 'truncation' if part.get('compaction_kind') == 'truncation' else 'summary'
+    return CompactionPart(content=_content(part), kind=kind)
+
+
+def _data_part(part: dict[str, object]) -> UnknownCapabilityPart:
+    """A data capability part, as a capability part that keeps its kind.
+
+    The trace records the part's kind and content, but not the typed fields or rendering facts its class declares, so it
+    can't be rebuilt as that class. A part of unknown kind with it renders and searches as data labeled with the kind,
+    not as the user's words.
+    """
+    return UnknownCapabilityPart(
+        kind=str(part['capability_kind']),
+        content=_content(part),
+        source=_UNSOURCED,
+        capability_id=_str_or_none(part.get('capability_id')),
+    )
+
+
 def _request_part(part: dict[str, object], role: object, left_out: bool) -> ModelRequestPart | None:
     kind = part.get('type')
     if 'kind' in part:
@@ -251,10 +343,13 @@ def _request_part(part: dict[str, object], role: object, left_out: bool) -> Mode
         # something said in the conversation.
         return None
     if 'state_statement' in part:
-        # A statement of keyed state, of any `StatePart` kind. The trace records neither its key nor its `on_change`, so
-        # a value a later statement replaced can't be told from a current one, and it would read as the user's words.
-        # The run's live context states the current value again anyway.
+        # A statement of state is rebuilt from the whole history, which tells the current statement of each key from
+        # the ones it replaced: see `_current_statements`.
         return None
+    if 'compaction_kind' in part:
+        return _compaction_part(part)
+    if 'capability_kind' in part:
+        return _data_part(part)
     if kind == 'tool_call_response':
         return ToolReturnPart(
             tool_name=str(part.get('name', '')),
@@ -262,11 +357,10 @@ def _request_part(part: dict[str, object], role: object, left_out: bool) -> Mode
             tool_call_id=str(part.get('id', '')),
         )
     if kind == 'text' and role == 'system':
-        content = _content(part)
-        # The trace doesn't record a system prompt's scope, so one that applied to a single request (`scope='request'`)
-        # can't be told from the conversation's own, and the other sources leave those out. Only a compaction summary
-        # saved as a system prompt, which is the conversation's, is kept.
-        return SystemPromptPart(content=content) if content.startswith(SUMMARY_PREFIX) else None
+        # A request-scoped prompt applied to its own request only, so it isn't conversation, as in the other sources.
+        if part.get('scope') == 'request':
+            return None
+        return SystemPromptPart(content=_content(part), context_id=_str_or_none(part.get('context_id')))
     if kind == 'text':
         return UserPromptPart(content=_content(part))
     return UserPromptPart(content=f'[{kind}]')
@@ -278,25 +372,41 @@ def otel_to_messages(otel_messages: object, *, start: int = 0) -> list[ModelMess
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
     (images, files) become a short text placeholder, as does content a run recorded with `include_content=False` left
-    out. Records of state changes between requests are left out, and so are statements of keyed state (`StatePart`),
-    since the trace doesn't record which ones a later statement replaced. System prompts are left out too, but for a
-    compaction summary saved as one, since the trace doesn't record which applied to a single request only. Every
-    stored entry from `start` on yields one message, an empty one if it holds no parts, so a message's position matches
-    its position in the stored history.
+    out. Records of state changes between requests are left out.
+
+    What a trace records where each part came from rebuilds the parts it can, rather than reading them as the user's
+    words: a statement of state for the latest statement of its `(capability_kind, state_key)` only, and none for a
+    key whose latest statement is withdrawn (a run that left content out records no key, so none is kept); a data
+    capability part with its kind, and a compaction part as the kind it records. System prompts are kept with their
+    `context_id`, except request-scoped ones (`scope='request'`), which applied to a single request only.
+
+    Every stored entry from `start` on yields one message, an empty one if it holds no parts, so a message's position
+    matches its position in the stored history.
     Whether the run left content out is judged from all of its entries, not only those from `start`.
     """
     entries = _list(otel_messages)
     left_out = _content_left_out(entries)
+    statements = _current_statements(entries)
     messages: list[ModelMessage] = []
-    for entry in entries[start:]:
+    for index, entry in enumerate(entries):
+        if index < start:
+            continue
         message = cast(dict[str, object], entry) if isinstance(entry, dict) else {}
         role = message.get('role')
         parts = _dicts(message.get('parts'))
         if role == 'assistant':
             messages.append(ModelResponse(parts=[_response_part(part, left_out) for part in parts]))
-        else:
-            request_parts = [_request_part(part, role, left_out) for part in parts]
-            messages.append(ModelRequest(parts=[part for part in request_parts if part is not None]))
+            continue
+        request_parts: list[ModelRequestPart] = []
+        for part_index, part in enumerate(parts):
+            statement = statements.get((index, part_index))
+            if statement is not None:
+                request_parts.append(statement)
+                continue
+            request_part = _request_part(part, role, left_out)
+            if request_part is not None:
+                request_parts.append(request_part)
+        messages.append(ModelRequest(parts=request_parts))
     return messages
 
 
@@ -345,9 +455,10 @@ class LogfireHistorySource:
     use `StepPersistence` with `SqliteIndexedHistorySource` instead.
 
     The trace records less about each part than the history does, so this source searches less, or labels it less
-    precisely, than the others: `StatePart` statements and system prompts are left out (see `otel_to_messages`), and
-    what a capability added on the user channel, such as a sub-agent's report or a compaction's note, is recorded as
-    plain user text, so it comes back, and is shown, as the user's words.
+    precisely, than the others: a statement of state is kept only while it is the latest statement of its key, and
+    request-scoped system prompts are left out (see `otel_to_messages`). What a capability added on the user channel as
+    an instruction, such as a compaction's receipt, is recorded as plain user text, so it comes back, and is shown, as
+    the user's words.
     """
 
     def __init__(

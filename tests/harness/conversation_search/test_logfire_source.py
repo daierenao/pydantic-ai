@@ -16,6 +16,7 @@ import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import logfire
 import pytest
@@ -25,9 +26,12 @@ from opentelemetry.trace import NoOpTracer
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     StatePart,
@@ -36,6 +40,7 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     UserSource,
 )
@@ -46,8 +51,12 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search import (
     ConversationSearchToolset,
+    HistorySource,
     LogfireHistorySource,
+    SearchableHistorySource,
+    SnapshotHistorySource,
 )
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord
 
 from ...conftest import IsDatetime, IsNow
 
@@ -124,8 +133,22 @@ class _Remembered(StatePart, namespace='test_logfire_source', name='remembered',
     """A `StatePart` kind of its own, which a trace records under its own `capability_kind`."""
 
 
+@dataclass(kw_only=True)
+class ReportPart(DataCapabilityPart[str], namespace='test_logfire_source', name='report', tag='report'):
+    """A data capability part of its own, which a trace records under its own `capability_kind`."""
+
+
 def _secret(content: str) -> StatePart:
     return StatePart(key='secret', content=content, on_change='rewrite', source=UserSource())
+
+
+def _raw(otel_messages: object) -> list[dict[str, Any]]:
+    """The recorded trace messages, as the JSON objects the source reads."""
+    return cast(list[dict[str, Any]], otel_messages)
+
+
+def _reply(text: str) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(text)])
 
 
 def _user(text: str) -> dict[str, object]:
@@ -163,7 +186,7 @@ def _ctx(
     )
 
 
-def _toolset(source: LogfireHistorySource) -> ConversationSearchToolset[None]:
+def _toolset(source: HistorySource | SearchableHistorySource) -> ConversationSearchToolset[None]:
     return ConversationSearchToolset(source, tool_id='conversation-search', max_matches=5, context_lines=1, scope='all')
 
 
@@ -194,8 +217,7 @@ class TestTraceMessages:
         ]
         messages = await _history(raw)
         assert messages == [
-            # A system prompt is left out: see `test_leaves_out_system_prompts_but_compaction_summaries`.
-            ModelRequest(parts=[]),
+            ModelRequest(parts=[SystemPromptPart(content='be brief', timestamp=IsDatetime())]),
             ModelRequest(
                 parts=[
                     UserPromptPart(content='ship it', timestamp=IsDatetime()),
@@ -283,7 +305,7 @@ class TestTraceMessages:
         ]
         not_recorded = '[content not recorded]'
         assert await _history(raw) == [
-            ModelRequest(parts=[]),
+            ModelRequest(parts=[SystemPromptPart(content=not_recorded, timestamp=IsDatetime())]),
             ModelRequest(parts=[UserPromptPart(content=not_recorded, timestamp=IsDatetime())]),
             ModelResponse(
                 parts=[
@@ -338,12 +360,8 @@ class TestTraceMessages:
         raw: list[object] = [{'role': 'user', 'parts': [change, {'type': 'text', 'content': 'ship it'}]}]
         assert await _history(raw) == [ModelRequest(parts=[UserPromptPart(content='ship it', timestamp=IsDatetime())])]
 
-    async def test_leaves_out_statements_of_state(self) -> None:
-        """No `StatePart` statement is recalled, of any kind: the trace records neither its key nor its `on_change`.
-
-        So a value a later `on_change='rewrite'` statement replaced can't be found, as over the other sources
-        (#19867), and no statement comes back as the user's words.
-        """
+    async def test_rebuilds_only_the_current_statement_of_each_state_key(self) -> None:
+        """Only the latest statement of each `(capability_kind, state_key)` is recalled, and none once withdrawn."""
         recorded = InstrumentationSettings().messages_to_otel_messages(
             [
                 ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
@@ -355,24 +373,120 @@ class TestTraceMessages:
                         _Remembered(key='prefs', content='TEAPREF token', source=UserSource()),
                     ]
                 ),
+                ModelRequest(
+                    parts=[
+                        UserPromptPart('enough'),
+                        StatePart(key='secret', content='', on_change='rewrite', withdrawn=True, source=UserSource()),
+                    ]
+                ),
             ]
         )
         history = await _history(recorded)
         assert [[getattr(part, 'content') for part in message.parts] for message in history] == [
+            # The first statement of `secret` is replaced by the second, which the withdrawal then withdraws.
             ['start'],
             ['noted'],
-            ['go'],
+            ['go', 'TEAPREF token'],
+            ['enough'],
         ]
         source = LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc')
-        for word in ('oldsecret', 'newsecret', 'teapref'):
+        for word in ('oldsecret', 'newsecret'):
             assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1) == []
+        assert 'TEAPREF token' in str(
+            await source.search('teapref', conversation_id=None, run_id=None, limit=3, context_lines=1)
+        )
 
-    async def test_leaves_out_system_prompts_but_compaction_summaries(self) -> None:
-        """The trace doesn't record a system prompt's scope, so none is recalled, but a compaction summary saved as one.
+    async def test_rebuilds_a_statement_as_its_registered_kind(self) -> None:
+        recorded = InstrumentationSettings().messages_to_otel_messages(
+            [
+                ModelRequest(
+                    parts=[
+                        _secret('NEWSECRET token'),
+                        _Remembered(key='prefs', content='TEAPREF token', source=UserSource()),
+                    ]
+                )
+            ]
+        )
+        (request,) = await _history(recorded)
+        secret, remembered = request.parts
+        assert type(secret) is StatePart
+        assert isinstance(secret, StatePart)
+        assert (secret.key, secret.content, secret.on_change, secret.withdrawn) == (
+            'secret',
+            'NEWSECRET token',
+            'rewrite',
+            False,
+        )
+        assert type(remembered) is _Remembered
+        assert isinstance(remembered, _Remembered)
+        assert (remembered.key, remembered.content, remembered.on_change) == ('prefs', 'TEAPREF token', 'append')
+        assert remembered.kind == 'test_logfire_source.remembered'
 
-        A request-scoped prompt (`scope='request'`) applied to its own request only, and the other sources leave it
-        out (#19789). It's recorded exactly like the conversation's own, so both are left out.
-        """
+    async def test_a_statement_of_an_unregistered_kind_keeps_its_kind(self) -> None:
+        """A `StatePart` kind this process doesn't have is recalled as data of its kind, not as the user's words."""
+        recorded = _raw(
+            InstrumentationSettings().messages_to_otel_messages(
+                [ModelRequest(parts=[_Remembered(key='prefs', content='TEAPREF token', source=UserSource())])]
+            )
+        )
+        recorded[0]['parts'][0]['capability_kind'] = 'elsewhere.remembered'
+        (request,) = await _history(recorded)
+        (part,) = request.parts
+        assert isinstance(part, UnknownCapabilityPart)
+        assert (part.kind, part.content, part.capability_id) == ('elsewhere.remembered', 'TEAPREF token', None)
+        assert part.record_id == recorded[0]['parts'][0]['record_id']
+        toolset = _toolset(LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc'))
+        rendered = await toolset.search_conversation_history(_ctx(None), 'teapref')
+        assert (
+            '<recalled_entry role="data" step="0" authority="none" kind="elsewhere.remembered">TEAPREF token'
+            '</recalled_entry>'
+        ) in rendered
+        assert 'role="user"' not in rendered
+
+    async def test_statements_stay_out_of_a_run_that_left_content_out(self) -> None:
+        """A run recorded with `include_content=False` holds neither key nor value, so no statement comes back."""
+        recorded = InstrumentationSettings(include_content=False).messages_to_otel_messages(
+            [
+                ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+                ModelRequest(parts=[UserPromptPart('go'), _secret('NEWSECRET token')]),
+            ]
+        )
+        history = await _history(recorded)
+        assert [type(part) for message in history for part in message.parts] == [UserPromptPart, UserPromptPart]
+
+    async def test_agrees_with_snapshot_history_on_a_withdrawn_state_key(self) -> None:
+        """Over Logfire and over a snapshot store, a value a later statement replaced or withdrew isn't recalled."""
+        first: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+            _reply('noted'),
+        ]
+        later: list[ModelMessage] = [
+            *first,
+            ModelRequest(parts=[UserPromptPart('go'), _secret('NEWSECRET token')]),
+            _reply('done'),
+            ModelRequest(
+                parts=[
+                    UserPromptPart('enough'),
+                    StatePart(key='secret', content='', on_change='rewrite', withdrawn=True, source=UserSource()),
+                ]
+            ),
+            _reply('forgotten'),
+        ]
+        recorded = InstrumentationSettings().messages_to_otel_messages(later)
+        over_logfire = _toolset(LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc'))
+        store = InMemoryStepStore()
+        await store.register_run(RunRecord(run_id=RUN, conversation_id='c1'))
+        await store.save_snapshot(ContinuableSnapshot(run_id=RUN, step_index=0, messages=later))
+        over_snapshot = _toolset(SnapshotHistorySource(store))
+        for word in ('oldsecret', 'newsecret', 'start', 'noted', 'enough', 'forgotten'):
+            logfire_result = await over_logfire.search_conversation_history(_ctx('c1'), word)
+            snapshot_result = await over_snapshot.search_conversation_history(_ctx('c1'), word)
+            assert logfire_result.startswith('No matches') == snapshot_result.startswith('No matches'), word
+        for word in ('start', 'noted', 'enough', 'forgotten'):
+            assert (await over_logfire.search_conversation_history(_ctx('c1'), word)).startswith('Found'), word
+
+    async def test_rebuilds_system_prompts_except_request_scoped_ones(self) -> None:
+        """A prompt is recalled with its `context_id`, except a `scope='request'` one, which applied to one request."""
         summary = f'{SUMMARY_PREFIX}we agreed on freight'
         recorded = InstrumentationSettings().messages_to_otel_messages(
             [
@@ -380,21 +494,78 @@ class TestTraceMessages:
                     parts=[
                         SystemPromptPart('ALWAYSON rules'),
                         SystemPromptPart('ONCEONLY rules', scope='request'),
+                        SystemPromptPart('CONTEXT rules', context_id='system_prompt:rules'),
                         UserPromptPart('start'),
                     ]
                 ),
                 ModelRequest(parts=[SystemPromptPart(summary)]),
             ]
         )
-        # The trace records a request's system prompts as a message of their own, which stays, empty.
+        # The trace records a request's system prompts as a message of their own.
         assert await _history(recorded) == [
-            ModelRequest(parts=[]),
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content='ALWAYSON rules', timestamp=IsDatetime()),
+                    SystemPromptPart(content='CONTEXT rules', context_id='system_prompt:rules', timestamp=IsDatetime()),
+                ]
+            ),
             ModelRequest(parts=[UserPromptPart(content='start', timestamp=IsDatetime())]),
             ModelRequest(parts=[SystemPromptPart(content=summary, timestamp=IsDatetime())]),
         ]
         source = LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc')
-        for word in ('alwayson', 'onceonly'):
+        for word in ('onceonly', 'freight'):
             assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1) == []
+        for word in ('alwayson', 'context'):
+            assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1), word
+
+    async def test_rebuilds_data_parts_as_their_kind_not_as_user_text(self) -> None:
+        report = ReportPart(content='the WALLABY report is in', source=ModelSource('sub-agent'))
+        recorded = InstrumentationSettings().messages_to_otel_messages(
+            [ModelRequest(parts=[UserPromptPart('start'), report])]
+        )
+        (request,) = await _history(recorded)
+        assert [type(part) for part in request.parts] == [UserPromptPart, UnknownCapabilityPart]
+        data = request.parts[1]
+        assert isinstance(data, UnknownCapabilityPart)
+        assert (data.kind, data.content) == ('test_logfire_source.report', 'the WALLABY report is in')
+        toolset = _toolset(LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc'))
+        rendered = await toolset.search_conversation_history(_ctx(None), 'wallaby')
+        assert (
+            '<recalled_entry role="data" step="0" authority="none" kind="test_logfire_source.report">'
+            'the WALLABY report is in</recalled_entry>'
+        ) in rendered
+
+    async def test_rebuilds_compaction_parts_as_the_kind_they_record(self) -> None:
+        recorded = InstrumentationSettings().messages_to_otel_messages(
+            [
+                ModelRequest(
+                    parts=[
+                        UserPromptPart('start'),
+                        CompactionPart(content='we agreed on freight', kind='summary'),
+                        CompactionPart(content='earlier turns were dropped', kind='truncation'),
+                    ]
+                )
+            ]
+        )
+        (request,) = await _history(recorded)
+        assert request.parts[1:] == [
+            CompactionPart(content='we agreed on freight', kind='summary'),
+            CompactionPart(content='earlier turns were dropped', kind='truncation'),
+        ]
+        toolset = _toolset(LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc'))
+        rendered = await toolset.search_conversation_history(_ctx(None), 'freight')
+        assert '<recalled_entry role="summary"' in rendered
+        assert 'role="user" step="0" authority="user">we agreed' not in rendered
+
+    async def test_rebuilds_a_statement_whose_trace_left_out_its_record_id(self) -> None:
+        recorded = _raw(
+            InstrumentationSettings().messages_to_otel_messages([ModelRequest(parts=[_secret('NEWSECRET token')])])
+        )
+        del recorded[0]['parts'][0]['record_id']
+        (request,) = await _history(recorded)
+        (part,) = request.parts
+        assert isinstance(part, StatePart)
+        assert part.content == 'NEWSECRET token' and part.record_id
 
     async def test_ignores_what_is_not_a_message_list(self) -> None:
         assert await _history('not json') == []
